@@ -198,3 +198,114 @@ fn rendered_schema_has_a_hard_size_cap() {
 
     assert_eq!(render_json_schema_to_typescript(&schema), "unknown");
 }
+
+#[test]
+fn intersects_all_of_with_sibling_properties_and_required() {
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "allOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "base": { "type": "string" }
+                }
+            }
+        ],
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["auto", "manual"]
+            }
+        },
+        "required": ["mode"]
+    });
+
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        r#"{ base?: string; } & ({ mode: "auto" | "manual"; [key: string]: unknown; })"#
+    );
+
+    // Bare `type: "object"` beside `allOf` with no sibling properties/required adds no noise.
+    let plain_composition = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "allOf": [
+            { "type": "object", "properties": { "a": { "type": "string" } } },
+            { "type": "object", "properties": { "b": { "type": "number" } } }
+        ]
+    });
+    assert_eq!(
+        render_json_schema_to_typescript(&plain_composition),
+        "{ a?: string; } & { b?: number; }"
+    );
+}
+
+#[test]
+fn intersects_one_of_and_any_of_with_sibling_properties_and_required_only_branches() {
+    // Reproduces openai/codex#42283: root-level `oneOf` with `required`-only branches beside
+    // sibling `properties` and `additionalProperties: false`.
+    let one_of_schema = json!({
+        "type": "object",
+        "properties": {
+            "field_a": { "type": "object", "additionalProperties": false },
+            "field_n": { "type": "object", "additionalProperties": false }
+        },
+        "oneOf": [
+            { "required": ["field_a"] },
+            { "required": ["field_n"] }
+        ],
+        "additionalProperties": false
+    });
+    assert_eq!(
+        render_json_schema_to_typescript(&one_of_schema),
+        "({ field_a: unknown; [key: string]: unknown; } | { field_n: unknown; [key: string]: unknown; }) & { field_a?: {}; field_n?: {}; }"
+    );
+
+    // Same pattern with `anyOf` (e.g., query-or-reference inputs beside filter properties).
+    let any_of_schema = json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string" },
+            "reference": { "type": "string" },
+            "filters": { "type": "object", "properties": { "tags": { "type": "array", "items": { "type": "string" } } } }
+        },
+        "anyOf": [
+            { "required": ["query"] },
+            { "required": ["reference"] }
+        ]
+    });
+    assert_eq!(
+        render_json_schema_to_typescript(&any_of_schema),
+        "({ query: unknown; [key: string]: unknown; } | { reference: unknown; [key: string]: unknown; }) & { filters?: { tags?: Array<string>; }; query?: string; reference?: string; }"
+    );
+}
+
+#[test]
+fn omits_unknown_all_of_members_and_falls_back_to_sibling_type_or_properties() {
+    // Reproduces openai/codex#64554: sibling `type: "string"` beside an untyped `allOf` member.
+    let refined_string = json!({
+        "type": "string",
+        "pattern": "^[0-9a-f-]{36}$",
+        "allOf": [{ "pattern": "^[^A-Z]*$" }]
+    });
+    assert_eq!(render_json_schema_to_typescript(&refined_string), "string");
+
+    // Unhandled `not` and `if`/`then` `allOf` members do not pollute or hide sibling object fields.
+    let conditional_object = json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string" },
+            "value": { "type": "integer" }
+        },
+        "required": ["kind", "value"],
+        "allOf": [
+            { "if": { "properties": { "kind": { "const": "summary" } } }, "then": { "required": ["value"] } },
+            { "not": { "required": ["internal"] } }
+        ]
+    });
+    assert_eq!(
+        render_json_schema_to_typescript(&conditional_object),
+        "{ kind: string; value: number; }"
+    );
+}

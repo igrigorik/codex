@@ -109,6 +109,8 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             }
         }
 
+        let mut clauses = Vec::new();
+
         for key in ["anyOf", "oneOf"] {
             if let Some(variants) = map.get(key).and_then(JsonValue::as_array) {
                 let mut rendered = Vec::new();
@@ -119,40 +121,54 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
                     rendered.push(self.render(variant));
                 }
                 if !rendered.is_empty() {
-                    return rendered.join(" | ");
+                    clauses.push(rendered.join(" | "));
                 }
             }
         }
 
         if let Some(variants) = map.get("allOf").and_then(JsonValue::as_array) {
-            let mut rendered = Vec::new();
             for variant in variants {
                 if self.render_work_budget_exhausted {
                     return "unknown".to_string();
                 }
-                rendered.push(parenthesize_union_for_intersection(self.render(variant)));
-            }
-            if !rendered.is_empty() {
-                return rendered.join(" & ");
+                clauses.push(self.render(variant));
             }
         }
 
+        let has_concrete_composition = clauses.iter().any(|clause| clause != "unknown");
+        if !has_concrete_composition || has_sibling_structural_keywords(map) {
+            let structural = self.render_structural_keywords(map);
+            if self.render_work_budget_exhausted {
+                return "unknown".to_string();
+            }
+            if let Some(structural) = structural {
+                clauses.push(structural);
+            }
+        }
+
+        intersect_types(clauses)
+    }
+
+    fn render_structural_keywords(
+        &mut self,
+        map: &serde_json::Map<String, JsonValue>,
+    ) -> Option<String> {
         if let Some(schema_type) = map.get("type") {
             if let Some(types) = schema_type.as_array() {
                 let mut rendered = Vec::new();
                 for schema_type in types.iter().filter_map(JsonValue::as_str) {
                     if self.render_work_budget_exhausted {
-                        return "unknown".to_string();
+                        return Some("unknown".to_string());
                     }
                     rendered.push(self.render_type_keyword(map, schema_type));
                 }
                 if !rendered.is_empty() {
-                    return rendered.join(" | ");
+                    return Some(rendered.join(" | "));
                 }
             }
 
             if let Some(schema_type) = schema_type.as_str() {
-                return self.render_type_keyword(map, schema_type);
+                return Some(self.render_type_keyword(map, schema_type));
             }
         }
 
@@ -160,14 +176,14 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             || map.contains_key("additionalProperties")
             || map.contains_key("required")
         {
-            return self.render_object(map);
+            return Some(self.render_object(map));
         }
 
         if map.contains_key("items") || map.contains_key("prefixItems") {
-            return self.render_array(map);
+            return Some(self.render_array(map));
         }
 
-        "unknown".to_string()
+        None
     }
 
     fn render_ref(&mut self, map: &serde_json::Map<String, JsonValue>) -> String {
@@ -341,6 +357,13 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
 
         let mut sorted_properties = properties.iter().collect::<Vec<_>>();
         sorted_properties.sort_unstable_by_key(|(name_a, _)| *name_a);
+        let mut undeclared_required = required
+            .iter()
+            .copied()
+            .filter(|name| !properties.contains_key(*name))
+            .collect::<Vec<_>>();
+        undeclared_required.sort_unstable();
+        undeclared_required.dedup();
         if sorted_properties
             .iter()
             .any(|(_, value)| has_property_description(value))
@@ -373,6 +396,16 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
                     return "unknown".to_string();
                 }
             }
+            for name in undeclared_required {
+                if name.len() > self.remaining_render_work_bytes {
+                    self.render_work_budget_exhausted = true;
+                    return "unknown".to_string();
+                }
+                let property_name = render_json_schema_property_name(name);
+                if !self.push_render_line(&mut lines, format!("  {property_name}: unknown;")) {
+                    return "unknown".to_string();
+                }
+            }
 
             if !self.append_additional_properties_line(&mut lines, map, properties, "  ")
                 || !self.push_render_line(&mut lines, "}".to_string())
@@ -386,6 +419,16 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
         for (name, value) in sorted_properties {
             let property = self.render_object_property(name, value, &required);
             if self.render_work_budget_exhausted || !self.push_render_line(&mut lines, property) {
+                return "unknown".to_string();
+            }
+        }
+        for name in undeclared_required {
+            if name.len() > self.remaining_render_work_bytes {
+                self.render_work_budget_exhausted = true;
+                return "unknown".to_string();
+            }
+            let property_name = render_json_schema_property_name(name);
+            if !self.push_render_line(&mut lines, format!("{property_name}: unknown;")) {
                 return "unknown".to_string();
             }
         }
@@ -435,6 +478,34 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
         lines.push(line);
         true
     }
+}
+
+fn intersect_types(parts: Vec<String>) -> String {
+    let mut concrete: Vec<String> = parts.into_iter().filter(|part| part != "unknown").collect();
+    match concrete.len() {
+        0 => "unknown".to_string(),
+        1 => concrete.pop().unwrap_or_else(|| "unknown".to_string()),
+        _ => concrete
+            .into_iter()
+            .map(parenthesize_union_for_intersection)
+            .collect::<Vec<_>>()
+            .join(" & "),
+    }
+}
+
+fn has_sibling_structural_keywords(map: &serde_json::Map<String, JsonValue>) -> bool {
+    map.get("properties")
+        .and_then(JsonValue::as_object)
+        .is_some_and(|properties| !properties.is_empty())
+        || map
+            .get("required")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|required| !required.is_empty())
+        || map
+            .get("additionalProperties")
+            .is_some_and(JsonValue::is_object)
+        || map.contains_key("items")
+        || map.contains_key("prefixItems")
 }
 
 fn parenthesize_union_for_intersection(rendered: String) -> String {
