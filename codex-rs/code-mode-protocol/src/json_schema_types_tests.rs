@@ -309,3 +309,54 @@ fn omits_unknown_all_of_members_and_falls_back_to_sibling_type_or_properties() {
         "{ kind: string; value: number; }"
     );
 }
+
+#[test]
+fn deeply_nested_schema_within_max_bytes_does_not_exhaust_work_budget() {
+    // Build an 8-level nested object whose final TypeScript rendering is ~7 KiB
+    // (well below the 16 KiB output cap). Bottom-up O(depth * size) work accounting
+    // charged each leaf at every ancestor and collapsed this to `unknown`.
+    let mut leaf_props = serde_json::Map::new();
+    for i in 0..20 {
+        leaf_props.insert(
+            format!("field_{i:02}"),
+            json!({
+                "type": "string",
+                "description": "Concise field description explaining expected input value and format for the caller."
+            }),
+        );
+    }
+    let mut current = json!({
+        "type": "object",
+        "properties": leaf_props
+    });
+    for depth in 0..8 {
+        current = json!({
+            "type": "object",
+            "properties": {
+                format!("level_{depth}"): {
+                    "allOf": [current]
+                }
+            }
+        });
+    }
+
+    let mut renderer = JsonSchemaTypeRenderer::new(&current, DEFAULT_INPUT_SCHEMA_MAX_BYTES);
+    let rendered = renderer.render(&current);
+    assert!(!renderer.render_work_budget_exhausted);
+    assert!(rendered.len() < DEFAULT_INPUT_SCHEMA_MAX_BYTES);
+    assert!(rendered.contains("field_00?: string;"));
+    assert!(rendered.contains("field_19?: string;"));
+}
+
+#[test]
+fn truncated_unknown_clauses_still_count_toward_work_budget() {
+    // Even though `"unknown"` clauses are truncated out of intersections, their
+    // bytes remain charged so pathological schemas cannot bypass the work budget.
+    let budget = 256;
+    let schema = json!({
+        "allOf": (0..200).map(|_| json!({ "not": { "required": ["x"] } })).collect::<Vec<_>>()
+    });
+    let mut renderer = JsonSchemaTypeRenderer::new(&schema, budget);
+    assert_eq!(renderer.render(&schema), "unknown");
+    assert!(renderer.render_work_budget_exhausted);
+}

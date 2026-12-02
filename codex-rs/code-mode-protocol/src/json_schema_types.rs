@@ -11,8 +11,9 @@ const MAX_LOCAL_REF_EXPANSIONS_PER_PATH: usize = 2;
 const MAX_TOTAL_LOCAL_REF_EXPANSIONS: usize = 32;
 // Bound individual schema rendering before assembling the final declaration.
 pub const DEFAULT_INPUT_SCHEMA_MAX_BYTES: usize = 16_000;
-// Charge intermediate render strings as they are built so repeated local refs
-// cannot allocate unbounded expanded copies before the final schema cap runs.
+// Bound total bytes written (including discarded intermediate clauses) so
+// repeated local refs or pruned intersections cannot spend unbounded work
+// before the final rendered-size cap runs.
 const RENDER_WORK_MULTIPLIER: usize = 4;
 
 pub fn render_json_schema_to_typescript(schema: &JsonValue) -> String {
@@ -38,6 +39,7 @@ struct JsonSchemaTypeRenderer<'a> {
     remaining_local_ref_expansions: usize,
     remaining_render_work_bytes: usize,
     render_work_budget_exhausted: bool,
+    output: String,
 }
 
 impl<'a> JsonSchemaTypeRenderer<'a> {
@@ -49,12 +51,24 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             remaining_local_ref_expansions: MAX_TOTAL_LOCAL_REF_EXPANSIONS,
             remaining_render_work_bytes: max_bytes.saturating_mul(RENDER_WORK_MULTIPLIER),
             render_work_budget_exhausted: false,
+            output: String::new(),
         }
     }
 
     fn render(&mut self, schema: &JsonValue) -> String {
+        self.output.clear();
+        self.render_into(schema);
         if self.render_work_budget_exhausted {
-            return "unknown".to_string();
+            self.output.clear();
+            "unknown".to_string()
+        } else {
+            std::mem::take(&mut self.output)
+        }
+    }
+
+    fn render_into(&mut self, schema: &JsonValue) {
+        if self.render_work_budget_exhausted {
+            return;
         }
 
         // A nested `$id` starts a new schema resource. Fragment-only refs below
@@ -67,108 +81,197 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             self.nested_schema_resource_depth += 1;
         }
 
-        let rendered = match schema {
-            JsonValue::Bool(true) => "unknown".to_string(),
-            JsonValue::Bool(false) => "never".to_string(),
+        match schema {
+            JsonValue::Bool(true) => {
+                self.write_str("unknown");
+            }
+            JsonValue::Bool(false) => {
+                self.write_str("never");
+            }
             JsonValue::Object(map) => self.render_map(map),
-            _ => "unknown".to_string(),
-        };
+            _ => {
+                self.write_str("unknown");
+            }
+        }
         if enters_nested_schema_resource {
             self.nested_schema_resource_depth -= 1;
         }
-        self.finish_render(rendered)
     }
 
-    fn render_map(&mut self, map: &serde_json::Map<String, JsonValue>) -> String {
+    fn render_map(&mut self, map: &serde_json::Map<String, JsonValue>) {
         if self.render_work_budget_exhausted {
-            return "unknown".to_string();
+            return;
         }
 
         if map.contains_key("$ref") {
-            return self.render_ref(map);
+            self.render_ref(map);
+            return;
         }
 
         if let Some(value) = map.get("const") {
-            return self.render_literal(value);
+            self.write_literal(value);
+            return;
         }
 
-        if let Some(values) = map.get("enum").and_then(JsonValue::as_array) {
-            let mut rendered = Vec::new();
-            for value in values {
-                let literal = self.render_literal(value);
-                if self.render_work_budget_exhausted {
-                    return "unknown".to_string();
+        if let Some(values) = map.get("enum").and_then(JsonValue::as_array)
+            && !values.is_empty()
+        {
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 && !self.write_str(" | ") {
+                    return;
                 }
-                if !self.consume_render_work(literal.len()) {
-                    return "unknown".to_string();
+                if !self.write_literal(value) {
+                    return;
                 }
-                rendered.push(literal);
             }
-            if !rendered.is_empty() {
-                return rendered.join(" | ");
-            }
+            return;
         }
 
-        let mut clauses = Vec::new();
+        let intersection_start = self.output.len();
+        let mut concrete_count = 0usize;
+        let mut first_clause_end = intersection_start;
 
         for key in ["anyOf", "oneOf"] {
-            if let Some(variants) = map.get(key).and_then(JsonValue::as_array) {
-                let mut rendered = Vec::new();
-                for variant in variants {
-                    if self.render_work_budget_exhausted {
-                        return "unknown".to_string();
-                    }
-                    rendered.push(self.render(variant));
-                }
-                if !rendered.is_empty() {
-                    clauses.push(rendered.join(" | "));
+            if let Some(variants) = map.get(key).and_then(JsonValue::as_array)
+                && !variants.is_empty()
+            {
+                self.render_intersection_clause(
+                    intersection_start,
+                    &mut concrete_count,
+                    &mut first_clause_end,
+                    |renderer| renderer.render_union(variants),
+                );
+                if self.render_work_budget_exhausted {
+                    return;
                 }
             }
         }
 
         if let Some(variants) = map.get("allOf").and_then(JsonValue::as_array) {
             for variant in variants {
+                self.render_intersection_clause(
+                    intersection_start,
+                    &mut concrete_count,
+                    &mut first_clause_end,
+                    |renderer| renderer.render_into(variant),
+                );
                 if self.render_work_budget_exhausted {
-                    return "unknown".to_string();
+                    return;
                 }
-                clauses.push(self.render(variant));
             }
         }
 
-        let has_concrete_composition = clauses.iter().any(|clause| clause != "unknown");
-        if !has_concrete_composition || has_sibling_structural_keywords(map) {
-            let structural = self.render_structural_keywords(map);
+        if concrete_count == 0 || has_sibling_structural_keywords(map) {
+            self.render_intersection_clause(
+                intersection_start,
+                &mut concrete_count,
+                &mut first_clause_end,
+                |renderer| {
+                    if !renderer.render_structural_keywords(map) {
+                        renderer.write_str("unknown");
+                    }
+                },
+            );
             if self.render_work_budget_exhausted {
-                return "unknown".to_string();
-            }
-            if let Some(structural) = structural {
-                clauses.push(structural);
+                return;
             }
         }
 
-        intersect_types(clauses)
+        if concrete_count == 0 {
+            self.write_str("unknown");
+        }
     }
 
-    fn render_structural_keywords(
+    fn render_union(&mut self, variants: &[JsonValue]) {
+        for (index, variant) in variants.iter().enumerate() {
+            if index > 0 && !self.write_str(" | ") {
+                return;
+            }
+            self.render_into(variant);
+            if self.render_work_budget_exhausted {
+                return;
+            }
+        }
+    }
+
+    /// Append one clause to an intersection rooted at `intersection_start`, dropping `"unknown"`
+    /// identity clauses and parenthesizing union clauses only when intersected with another clause.
+    fn render_intersection_clause<F>(
         &mut self,
-        map: &serde_json::Map<String, JsonValue>,
-    ) -> Option<String> {
+        intersection_start: usize,
+        concrete_count: &mut usize,
+        first_clause_end: &mut usize,
+        render_clause: F,
+    ) where
+        F: FnOnce(&mut Self),
+    {
+        let sep_start = self.output.len();
+        if *concrete_count > 0 && !self.write_str(" & ") {
+            return;
+        }
+        let clause_start = self.output.len();
+        render_clause(self);
+        if self.render_work_budget_exhausted {
+            return;
+        }
+
+        if &self.output[clause_start..] == "unknown" {
+            self.output.truncate(sep_start);
+            return;
+        }
+
+        if *concrete_count == 0 {
+            *first_clause_end = self.output.len();
+            *concrete_count = 1;
+            return;
+        }
+
+        let mut current_start = clause_start;
+        if *concrete_count == 1
+            && self.output[intersection_start..*first_clause_end].contains(" | ")
+        {
+            if !self.consume_render_work(2) {
+                return;
+            }
+            self.output.insert(intersection_start, '(');
+            self.output.insert(*first_clause_end + 1, ')');
+            *first_clause_end += 2;
+            current_start += 2;
+        }
+
+        if self.output[current_start..].contains(" | ") {
+            if !self.consume_render_work(2) {
+                return;
+            }
+            self.output.insert(current_start, '(');
+            self.output.push(')');
+        }
+
+        *concrete_count += 1;
+    }
+
+    fn render_structural_keywords(&mut self, map: &serde_json::Map<String, JsonValue>) -> bool {
         if let Some(schema_type) = map.get("type") {
             if let Some(types) = schema_type.as_array() {
-                let mut rendered = Vec::new();
+                let mut wrote_any = false;
                 for schema_type in types.iter().filter_map(JsonValue::as_str) {
-                    if self.render_work_budget_exhausted {
-                        return Some("unknown".to_string());
+                    if wrote_any && !self.write_str(" | ") {
+                        return true;
                     }
-                    rendered.push(self.render_type_keyword(map, schema_type));
+                    self.render_type_keyword(map, schema_type);
+                    if self.render_work_budget_exhausted {
+                        return true;
+                    }
+                    wrote_any = true;
                 }
-                if !rendered.is_empty() {
-                    return Some(rendered.join(" | "));
+                if wrote_any {
+                    return true;
                 }
             }
 
             if let Some(schema_type) = schema_type.as_str() {
-                return Some(self.render_type_keyword(map, schema_type));
+                self.render_type_keyword(map, schema_type);
+                return true;
             }
         }
 
@@ -176,59 +279,67 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             || map.contains_key("additionalProperties")
             || map.contains_key("required")
         {
-            return Some(self.render_object(map));
+            self.render_object(map);
+            return true;
         }
 
         if map.contains_key("items") || map.contains_key("prefixItems") {
-            return Some(self.render_array(map));
+            self.render_array(map);
+            return true;
         }
 
-        None
+        false
     }
 
-    fn render_ref(&mut self, map: &serde_json::Map<String, JsonValue>) -> String {
-        let referenced_type = if self.nested_schema_resource_depth > 0 {
-            None
-        } else {
-            map.get("$ref")
-                .and_then(JsonValue::as_str)
-                .and_then(local_json_pointer)
-                .and_then(|pointer| {
-                    let active_expansions = self
-                        .active_local_ref_expansions
-                        .get(&pointer)
-                        .copied()
-                        .unwrap_or_default();
-                    if active_expansions >= MAX_LOCAL_REF_EXPANSIONS_PER_PATH {
-                        return Some("unknown".to_string());
-                    }
-                    if self.remaining_local_ref_expansions == 0 {
-                        return Some("unknown".to_string());
-                    }
-
-                    let root = self.root;
-                    let target = if pointer.is_empty() {
-                        Some(root)
-                    } else {
-                        root.pointer(&pointer)
-                    }?;
+    fn render_ref(&mut self, map: &serde_json::Map<String, JsonValue>) {
+        let ref_start = self.output.len();
+        let resolved = if self.nested_schema_resource_depth > 0 {
+            false
+        } else if let Some(pointer) = map
+            .get("$ref")
+            .and_then(JsonValue::as_str)
+            .and_then(local_json_pointer)
+        {
+            let active_expansions = self
+                .active_local_ref_expansions
+                .get(&pointer)
+                .copied()
+                .unwrap_or_default();
+            if active_expansions >= MAX_LOCAL_REF_EXPANSIONS_PER_PATH
+                || self.remaining_local_ref_expansions == 0
+            {
+                false
+            } else {
+                let target = if pointer.is_empty() {
+                    Some(self.root)
+                } else {
+                    self.root.pointer(&pointer)
+                };
+                if let Some(target) = target {
                     self.remaining_local_ref_expansions -= 1;
                     self.active_local_ref_expansions
                         .insert(pointer.clone(), active_expansions + 1);
-
-                    let rendered = self.render(target);
+                    self.render_into(target);
                     if active_expansions == 0 {
                         self.active_local_ref_expansions.remove(&pointer);
                     } else {
                         self.active_local_ref_expansions
                             .insert(pointer, active_expansions);
                     }
-                    Some(rendered)
-                })
+                    true
+                } else {
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        if !resolved {
+            self.write_str("unknown");
         }
-        .unwrap_or_else(|| "unknown".to_string());
         if self.render_work_budget_exhausted {
-            return "unknown".to_string();
+            return;
         }
 
         let siblings = map
@@ -237,93 +348,132 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if !has_renderable_schema_keywords(&siblings) {
-            return referenced_type;
+            return;
         }
 
-        let sibling_type = self.render_map(&siblings);
-        match (referenced_type.as_str(), sibling_type.as_str()) {
-            ("unknown", _) => sibling_type,
-            (_, "unknown") => referenced_type,
-            _ => format!("({referenced_type}) & ({sibling_type})"),
+        let ref_is_unknown = &self.output[ref_start..] == "unknown";
+        if ref_is_unknown {
+            self.output.truncate(ref_start);
+            self.render_map(&siblings);
+            return;
         }
+
+        let ref_end = self.output.len();
+        if !self.write_str(") & (") {
+            return;
+        }
+        let sibling_start = self.output.len();
+        self.render_map(&siblings);
+        if self.render_work_budget_exhausted {
+            return;
+        }
+
+        if &self.output[sibling_start..] == "unknown" {
+            self.output.truncate(ref_end);
+            return;
+        }
+
+        if !self.consume_render_work(2) {
+            return;
+        }
+        self.output.insert(ref_start, '(');
+        self.output.push(')');
     }
 
-    fn render_type_keyword(
-        &mut self,
-        map: &serde_json::Map<String, JsonValue>,
-        schema_type: &str,
-    ) -> String {
+    fn render_type_keyword(&mut self, map: &serde_json::Map<String, JsonValue>, schema_type: &str) {
         match schema_type {
-            "string" => "string".to_string(),
-            "number" | "integer" => "number".to_string(),
-            "boolean" => "boolean".to_string(),
-            "null" => "null".to_string(),
+            "string" => {
+                self.write_str("string");
+            }
+            "number" | "integer" => {
+                self.write_str("number");
+            }
+            "boolean" => {
+                self.write_str("boolean");
+            }
+            "null" => {
+                self.write_str("null");
+            }
             "array" => self.render_array(map),
             "object" => self.render_object(map),
-            _ => "unknown".to_string(),
+            _ => {
+                self.write_str("unknown");
+            }
         }
     }
 
-    fn render_array(&mut self, map: &serde_json::Map<String, JsonValue>) -> String {
+    fn render_array(&mut self, map: &serde_json::Map<String, JsonValue>) {
         if let Some(items) = map.get("items") {
-            let item_type = self.render(items);
+            if !self.write_str("Array<") {
+                return;
+            }
+            self.render_into(items);
             if self.render_work_budget_exhausted {
-                return "unknown".to_string();
+                return;
             }
-            return format!("Array<{item_type}>");
+            self.write_str(">");
+            return;
         }
 
-        if let Some(items) = map.get("prefixItems").and_then(JsonValue::as_array) {
-            let mut item_types = Vec::new();
-            for item in items {
-                if self.render_work_budget_exhausted {
-                    return "unknown".to_string();
+        if let Some(items) = map.get("prefixItems").and_then(JsonValue::as_array)
+            && !items.is_empty()
+        {
+            if !self.write_str("[") {
+                return;
+            }
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 && !self.write_str(", ") {
+                    return;
                 }
-                item_types.push(self.render(item));
+                self.render_into(item);
+                if self.render_work_budget_exhausted {
+                    return;
+                }
             }
-            if !item_types.is_empty() {
-                return format!("[{}]", item_types.join(", "));
-            }
+            self.write_str("]");
+            return;
         }
 
-        "unknown[]".to_string()
+        self.write_str("unknown[]");
     }
 
-    fn append_additional_properties_line(
+    fn write_additional_properties(
         &mut self,
-        lines: &mut Vec<String>,
         map: &serde_json::Map<String, JsonValue>,
         properties: &serde_json::Map<String, JsonValue>,
-        line_prefix: &str,
+        prefix: &str,
     ) -> bool {
         if let Some(additional_properties) = map.get("additionalProperties") {
-            let property_type = match additional_properties {
-                JsonValue::Bool(true) => Some("unknown".to_string()),
-                JsonValue::Bool(false) => None,
-                value => Some(self.render(value)),
-            };
-
-            if let Some(property_type) = property_type {
-                return self.push_render_line(
-                    lines,
-                    format!("{line_prefix}[key: string]: {property_type};"),
-                );
+            match additional_properties {
+                JsonValue::Bool(true) => {
+                    self.write_str(prefix) && self.write_str("[key: string]: unknown;")
+                }
+                JsonValue::Bool(false) => true,
+                value => {
+                    if !self.write_str(prefix) || !self.write_str("[key: string]: ") {
+                        return false;
+                    }
+                    self.render_into(value);
+                    !self.render_work_budget_exhausted && self.write_str(";")
+                }
             }
         } else if properties.is_empty() {
-            return self.push_render_line(lines, format!("{line_prefix}[key: string]: unknown;"));
+            self.write_str(prefix) && self.write_str("[key: string]: unknown;")
+        } else {
+            true
         }
-        true
     }
 
-    fn render_object_property(
+    fn write_object_property(
         &mut self,
+        prefix: &str,
         name: &str,
         value: &JsonValue,
         required: &[&str],
-    ) -> String {
+    ) -> bool {
         if name.len() > self.remaining_render_work_bytes {
             self.render_work_budget_exhausted = true;
-            return "unknown".to_string();
+            return false;
         }
         let optional = if required.iter().any(|required_name| required_name == &name) {
             ""
@@ -331,14 +481,18 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             "?"
         };
         let property_name = render_json_schema_property_name(name);
-        let property_type = self.render(value);
-        if self.render_work_budget_exhausted {
-            return "unknown".to_string();
+        if !self.write_str(prefix)
+            || !self.write_str(&property_name)
+            || !self.write_str(optional)
+            || !self.write_str(": ")
+        {
+            return false;
         }
-        format!("{property_name}{optional}: {property_type};")
+        self.render_into(value);
+        !self.render_work_budget_exhausted && self.write_str(";")
     }
 
-    fn render_object(&mut self, map: &serde_json::Map<String, JsonValue>) -> String {
+    fn render_object(&mut self, map: &serde_json::Map<String, JsonValue>) {
         let required = map
             .get("required")
             .and_then(JsonValue::as_array)
@@ -364,13 +518,13 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             .collect::<Vec<_>>();
         undeclared_required.sort_unstable();
         undeclared_required.dedup();
+
         if sorted_properties
             .iter()
             .any(|(_, value)| has_property_description(value))
         {
-            let mut lines = Vec::new();
-            if !self.push_render_line(&mut lines, "{".to_string()) {
-                return "unknown".to_string();
+            if !self.write_str("{") {
+                return;
             }
             for (name, value) in sorted_properties {
                 if let Some(description) = value.get("description").and_then(JsonValue::as_str) {
@@ -379,86 +533,102 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
                         .map(str::trim)
                         .filter(|line| !line.is_empty())
                     {
-                        if description_line.len().saturating_add(5)
+                        if description_line.len().saturating_add(6)
                             > self.remaining_render_work_bytes
-                            || !self
-                                .push_render_line(&mut lines, format!("  // {description_line}"))
+                            || !self.write_str("\n  // ")
+                            || !self.write_str(description_line)
                         {
-                            return "unknown".to_string();
+                            self.render_work_budget_exhausted = true;
+                            return;
                         }
                     }
                 }
 
-                let property = self.render_object_property(name, value, &required);
-                if self.render_work_budget_exhausted
-                    || !self.push_render_line(&mut lines, format!("  {property}"))
-                {
-                    return "unknown".to_string();
+                if !self.write_object_property("\n  ", name, value, &required) {
+                    return;
                 }
             }
             for name in undeclared_required {
                 if name.len() > self.remaining_render_work_bytes {
                     self.render_work_budget_exhausted = true;
-                    return "unknown".to_string();
+                    return;
                 }
                 let property_name = render_json_schema_property_name(name);
-                if !self.push_render_line(&mut lines, format!("  {property_name}: unknown;")) {
-                    return "unknown".to_string();
+                if !self.write_str("\n  ")
+                    || !self.write_str(&property_name)
+                    || !self.write_str(": unknown;")
+                {
+                    return;
                 }
             }
 
-            if !self.append_additional_properties_line(&mut lines, map, properties, "  ")
-                || !self.push_render_line(&mut lines, "}".to_string())
-            {
-                return "unknown".to_string();
+            if !self.write_additional_properties(map, properties, "\n  ") {
+                return;
             }
-            return lines.join("\n");
+            self.write_str("\n}");
+            return;
         }
 
-        let mut lines = Vec::new();
+        let has_additional = match map.get("additionalProperties") {
+            Some(JsonValue::Bool(false)) => false,
+            Some(_) => true,
+            None => properties.is_empty(),
+        };
+        if sorted_properties.is_empty() && undeclared_required.is_empty() && !has_additional {
+            self.write_str("{}");
+            return;
+        }
+
+        if !self.write_str("{ ") {
+            return;
+        }
+        let mut wrote_any = false;
         for (name, value) in sorted_properties {
-            let property = self.render_object_property(name, value, &required);
-            if self.render_work_budget_exhausted || !self.push_render_line(&mut lines, property) {
-                return "unknown".to_string();
+            let prefix = if wrote_any { " " } else { "" };
+            if !self.write_object_property(prefix, name, value, &required) {
+                return;
             }
+            wrote_any = true;
         }
         for name in undeclared_required {
             if name.len() > self.remaining_render_work_bytes {
                 self.render_work_budget_exhausted = true;
-                return "unknown".to_string();
+                return;
             }
+            let prefix = if wrote_any { " " } else { "" };
             let property_name = render_json_schema_property_name(name);
-            if !self.push_render_line(&mut lines, format!("{property_name}: unknown;")) {
-                return "unknown".to_string();
+            if !self.write_str(prefix)
+                || !self.write_str(&property_name)
+                || !self.write_str(": unknown;")
+            {
+                return;
             }
+            wrote_any = true;
         }
 
-        if !self.append_additional_properties_line(&mut lines, map, properties, "") {
-            return "unknown".to_string();
+        let additional_prefix = if wrote_any { " " } else { "" };
+        if !self.write_additional_properties(map, properties, additional_prefix) {
+            return;
         }
-
-        if lines.is_empty() {
-            return "{}".to_string();
-        }
-
-        format!("{{ {} }}", lines.join(" "))
+        self.write_str(" }");
     }
 
-    fn finish_render(&mut self, rendered: String) -> String {
-        if self.consume_render_work(rendered.len()) {
-            rendered
-        } else {
-            "unknown".to_string()
-        }
-    }
-
-    fn render_literal(&mut self, value: &JsonValue) -> String {
+    fn write_literal(&mut self, value: &JsonValue) -> bool {
         if json_literal_serialization_upper_bound(value) > self.remaining_render_work_bytes {
             self.render_work_budget_exhausted = true;
-            "unknown".to_string()
+            false
         } else {
-            render_json_schema_literal(value)
+            let literal = render_json_schema_literal(value);
+            self.write_str(&literal)
         }
+    }
+
+    fn write_str(&mut self, text: &str) -> bool {
+        if !self.consume_render_work(text.len()) {
+            return false;
+        }
+        self.output.push_str(text);
+        true
     }
 
     fn consume_render_work(&mut self, rendered_bytes: usize) -> bool {
@@ -469,27 +639,6 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             self.remaining_render_work_bytes -= rendered_bytes;
             true
         }
-    }
-
-    fn push_render_line(&mut self, lines: &mut Vec<String>, line: String) -> bool {
-        if !self.consume_render_work(line.len()) {
-            return false;
-        }
-        lines.push(line);
-        true
-    }
-}
-
-fn intersect_types(parts: Vec<String>) -> String {
-    let mut concrete: Vec<String> = parts.into_iter().filter(|part| part != "unknown").collect();
-    match concrete.len() {
-        0 => "unknown".to_string(),
-        1 => concrete.pop().unwrap_or_else(|| "unknown".to_string()),
-        _ => concrete
-            .into_iter()
-            .map(parenthesize_union_for_intersection)
-            .collect::<Vec<_>>()
-            .join(" & "),
     }
 }
 
@@ -506,14 +655,6 @@ fn has_sibling_structural_keywords(map: &serde_json::Map<String, JsonValue>) -> 
             .is_some_and(JsonValue::is_object)
         || map.contains_key("items")
         || map.contains_key("prefixItems")
-}
-
-fn parenthesize_union_for_intersection(rendered: String) -> String {
-    if rendered.contains(" | ") {
-        format!("({rendered})")
-    } else {
-        rendered
-    }
 }
 
 fn local_json_pointer(reference: &str) -> Option<String> {
